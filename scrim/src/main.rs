@@ -211,6 +211,9 @@ ENVIRONMENT
   SCRIM_PROFILE=1    print a timing breakdown on stderr
   SCRIM_DEBUG=1      print the page's console output on stderr
   SCRIM_NETLOG=1     log every request on stderr
+  SCRIM_PROXY        send every request - documents, redirects, subresources, prefetches -
+                     through this proxy, e.g. http://127.0.0.1:3128. A value scrim cannot parse
+                     is a hard error and NO_PROXY is ignored; invalid conventional proxy variables are also fatal
 
 EXAMPLES
   scrim fetch https://example.com --dump markdown

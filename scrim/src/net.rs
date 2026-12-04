@@ -180,31 +180,88 @@ enum Pending {
 
 /// The HTTPS agent, built on first use: loading the trust anchors (roots.rs) costs ~1 ms, which
 /// plain-HTTP sessions never pay.
-fn tls_agent() -> &'static ureq::Agent {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .user_agent(USER_AGENT)
-            // The macOS trust store, so TLS-inspecting proxies with a locally trusted CA work.
-            .tls_config(ureq::tls::TlsConfig::builder().root_certs({
-                let t = std::time::Instant::now();
-                let r = crate::roots::root_certs();
-                if std::env::var_os("SCRIM_PROFILE").is_some() {
-                    eprintln!("[prof] trust anchors {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
-                }
-                r
-            }).build())
-            .build()
-            .into()
-    })
+/// Resolve the proxy a process sends its requests through: `SCRIM_PROXY` when it is set and
+/// non-empty, else the conventional `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY` variables.
+///
+/// A `SCRIM_PROXY` value that does not parse is an error, never a silent fall back to direct
+/// connections, and while it is set `NO_PROXY` is ignored: no request — not a redirect, not a
+/// subresource, not a prefetch — can leave through anything but the proxy. That is what makes
+/// `SCRIM_PROXY` the transport half of a fail-closed egress boundary. The conventional variables
+/// keep `NO_PROXY`, as every other tool does.
+fn proxy_config_from(explicit: Option<&str>, conventional: Option<ureq::Proxy>) -> Result<Option<ureq::Proxy>, String> {
+    match explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        // Never echo the URI or parser detail: proxy URLs commonly contain credentials.
+        Some(raw) => ureq::Proxy::new(raw).map(Some).map_err(|_| "SCRIM_PROXY is not a valid proxy URL".to_string()),
+        None => Ok(conventional),
+    }
+}
+
+fn conventional_proxy_config(parsed: Option<ureq::Proxy>, configured: bool) -> Result<Option<ureq::Proxy>, String> {
+    match parsed {
+        Some(proxy) => Ok(Some(proxy)),
+        None if configured => Err("A conventional proxy variable is set but invalid; refusing a direct connection".into()),
+        None => Ok(None),
+    }
+}
+
+fn resolve_proxy_env() -> Result<Option<ureq::Proxy>, String> {
+    if let Some(value) = std::env::var_os("SCRIM_PROXY") {
+        let value = value.into_string().map_err(|_| "SCRIM_PROXY must contain valid UTF-8".to_string())?;
+        if !value.trim().is_empty() { return proxy_config_from(Some(&value), None); }
+    }
+    let configured = ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "all_proxy", "https_proxy", "http_proxy"]
+        .iter().any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
+    conventional_proxy_config(ureq::Proxy::try_from_env(), configured)
+}
+
+static PROXY: std::sync::LazyLock<Option<ureq::Proxy>> = std::sync::LazyLock::new(|| {
+    match resolve_proxy_env() {
+        Ok(p) => p,
+        Err(e) => { eprintln!("error: {e}"); std::process::exit(2); }
+    }
+});
+
+/// The plain-HTTP agent: redirects are followed by this module (so every hop's Set-Cookie is
+/// stored), statuses are surfaced as they are, and every request goes through `proxy`.
+fn plain_agent(proxy: Option<&ureq::Proxy>) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .user_agent(USER_AGENT)
+        .proxy(proxy.cloned())
+        .build()
+        .into()
+}
+
+/// The HTTPS agent, built on first use: loading the trust anchors (roots.rs) costs ~1 ms, which
+/// plain-HTTP sessions never pay. The same proxy as the plain agent.
+fn tls_agent(proxy: Option<&ureq::Proxy>) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .user_agent(USER_AGENT)
+        .proxy(proxy.cloned())
+        // The macOS trust store, so TLS-inspecting proxies with a locally trusted CA work.
+        .tls_config(ureq::tls::TlsConfig::builder().root_certs({
+            let t = std::time::Instant::now();
+            let r = crate::roots::root_certs();
+            if std::env::var_os("SCRIM_PROFILE").is_some() {
+                eprintln!("[prof] trust anchors {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+            }
+            r
+        }).build())
+        .build()
+        .into()
 }
 
 #[derive(Clone)]
 pub struct Net {
-    /// Plain HTTP; HTTPS goes through tls_agent().
+    /// Plain HTTP; HTTPS goes through `tls`.
     agent: ureq::Agent,
+    /// The proxy every request goes through, `None` for a direct connection (see `proxy_config`).
+    proxy: Option<ureq::Proxy>,
+    /// The HTTPS agent, built on first use (see `tls_agent`).
+    tls: Arc<std::sync::OnceLock<ureq::Agent>>,
     pub jar: Arc<Mutex<Jar>>,
     pub recorder: Option<Arc<Mutex<Recorder>>>,
     /// Subresources requested ahead of use (preload scan): plain GETs, taken by the first fetch.
@@ -223,14 +280,17 @@ struct Recent {
 const RECENT_BYTES: usize = 64 << 20;
 
 impl Net {
+    /// A direct session, or a proxied one when the environment asks for it (see `SCRIM_PROXY`).
     pub fn new() -> Net {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .user_agent(USER_AGENT)
-            .build()
-            .into();
-        Net { agent, jar: Arc::new(Mutex::new(Jar::default())), recorder: None, prefetched: Arc::new(Mutex::new(HashMap::new())), recent: Default::default() }
+        Net::with_proxy(PROXY.clone())
+    }
+
+    /// A session that sends every request — the document, each redirect, every subresource and
+    /// every prefetch — through `proxy`, or directly when it is `None`. Inside a sandbox that can
+    /// reach nothing but a policy-enforcing proxy, this is what keeps page-controlled URLs on it.
+    pub fn with_proxy(proxy: Option<ureq::Proxy>) -> Net {
+        Net { agent: plain_agent(proxy.as_ref()), proxy, tls: Arc::new(std::sync::OnceLock::new()),
+              jar: Arc::new(Mutex::new(Jar::default())), recorder: None, prefetched: Arc::new(Mutex::new(HashMap::new())), recent: Default::default() }
     }
 
     /// Start a GET in the background; the next plain GET of the same URL takes its result.
@@ -383,7 +443,7 @@ impl Net {
             if !cookie.is_empty() {
                 req = req.header("cookie", cookie);
             }
-            let agent = if url.scheme() == "https" { tls_agent() } else { &self.agent };
+            let agent = if url.scheme() == "https" { self.tls.get_or_init(|| tls_agent(self.proxy.as_ref())) } else { &self.agent };
             let res = match &body {
                 Some(b) => agent.run(req.body(b.clone()).map_err(|e| e.to_string())?),
                 None => agent.run(req.body(()).map_err(|e| e.to_string())?),
@@ -487,4 +547,145 @@ fn b64(s: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// Read a request head (request line and headers) one byte at a time: nothing past the blank
+    /// line may be buffered, because the bytes after it are the tunnel's payload.
+    fn read_head(sock: &mut std::net::TcpStream) -> Vec<String> {
+        let mut raw = Vec::new();
+        let mut b = [0u8; 1];
+        while !raw.ends_with(b"\r\n\r\n") {
+            match sock.read(&mut b) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => raw.push(b[0]),
+            }
+        }
+        String::from_utf8_lossy(&raw).lines().map(|l| l.trim_end().to_string()).collect()
+    }
+
+    /// Splice two sockets in both directions until they both end.
+    fn splice(a: &mut std::net::TcpStream, b: &mut std::net::TcpStream) {
+        let (mut a2, mut b2) = (a.try_clone().unwrap(), b.try_clone().unwrap());
+        let back = std::thread::spawn(move || {
+            let _ = std::io::copy(&mut b2, &mut a2);
+            let _ = a2.shutdown(std::net::Shutdown::Write);
+        });
+        let _ = std::io::copy(a, b);
+        let _ = b.shutdown(std::net::Shutdown::Write);
+        let _ = back.join();
+    }
+
+    /// A stand-in CONNECT proxy for one connection: records what it is sent, then answers
+    /// "Connection Established" and, when `tunnel` is set, splices the client to the target. This
+    /// is the whole protocol ureq uses: it tunnels every proxied request, plain HTTP included.
+    fn stub_proxy(tunnel: bool) -> (String, std::sync::mpsc::Receiver<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let head = read_head(&mut client);
+            let target = head.first().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
+            let _ = tx.send(head);
+            if !tunnel {
+                let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                let _ = client.flush();
+                return;
+            }
+            let mut upstream = std::net::TcpStream::connect(&target).unwrap();
+            let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let _ = client.flush();
+            splice(&mut client, &mut upstream);
+        });
+        (addr, rx)
+    }
+
+    /// An origin server for one request: records the head it receives and answers with a fixed body.
+    fn origin(body: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let head = read_head(&mut sock);
+            let _ = tx.send(head.join("\r\n"));
+            let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes());
+            let _ = sock.flush();
+        });
+        (addr, rx)
+    }
+
+    /// The request path ureq uses for a proxied URL, plain HTTP included, is a CONNECT tunnel, so
+    /// this test's "internet" is an origin only the proxy can reach: the page is fetched through the
+    /// proxy or not at all.
+    #[test]
+    fn http_requests_go_through_the_proxy() {
+        let (origin_addr, seen_request) = origin("from-origin");
+        let (proxy_addr, seen_connect) = stub_proxy(true);
+        let net = Net::with_proxy(Some(ureq::Proxy::new(&format!("http://{proxy_addr}")).unwrap()));
+        let r = net.fetch("GET", &format!("http://{origin_addr}/doc"), &[], None).unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.text(), "from-origin");
+        assert_eq!(seen_connect.recv().unwrap()[0], format!("CONNECT {origin_addr} HTTP/1.1"));
+        let request = seen_request.recv().unwrap();
+        assert!(request.starts_with("GET /doc HTTP/1.1\r\n"), "the origin sees origin-form: {request:?}");
+        assert!(request.to_ascii_lowercase().contains(&format!("host: {origin_addr}")), "{request:?}");
+    }
+
+    /// The HTTPS agent uses the same proxy: it CONNECTs to the target through it instead of opening
+    /// a socket to the target itself.
+    #[test]
+    fn https_requests_connect_through_the_proxy() {
+        let (addr, rx) = stub_proxy(false);
+        let agent = tls_agent(Some(&ureq::Proxy::new(&format!("http://{addr}")).unwrap()));
+        // The stub answers the CONNECT and closes, so the handshake after it fails: that is
+        // expected, and the recorded CONNECT is the evidence this test is about.
+        let target: ureq::http::Uri = "http://127.0.0.1:9/".parse().unwrap();
+        assert!(agent.get("https://example.invalid/").call().is_err());
+        assert_eq!(rx.recv().unwrap()[0], "CONNECT example.invalid:443 HTTP/1.1");
+        assert!(!ureq::Proxy::new(&format!("http://{addr}")).unwrap().is_no_proxy(&target), "SCRIM_PROXY carries no bypass list");
+    }
+
+    #[test]
+    fn scrim_proxy_is_explicit_and_never_optional_by_mistake() {
+        let conventional = ureq::Proxy::new("http://127.0.0.1:3128").unwrap();
+        assert_eq!(proxy_config_from(None, Some(conventional.clone())).unwrap().unwrap().port(), 3128);
+        assert_eq!(proxy_config_from(Some("  "), Some(conventional)).unwrap().unwrap().port(), 3128);
+        let explicit = proxy_config_from(Some("http://10.0.0.5:8080/"), None).unwrap().unwrap();
+        assert_eq!((explicit.host(), explicit.port()), ("10.0.0.5", 8080));
+        assert!(proxy_config_from(Some("10.0.0.5"), None).is_ok(), "the scheme is optional");
+        let err = proxy_config_from(Some("http://user:secret@not a valid host"), None).unwrap_err();
+        assert!(!err.contains("secret"), "proxy credentials must never appear in errors");
+        assert!(conventional_proxy_config(None, true).is_err(), "invalid conventional proxy must not fall back to direct");
+        assert!(conventional_proxy_config(None, false).unwrap().is_none());
+    }
+    #[test]
+    fn prefetch_uses_the_configured_proxy() {
+        let (origin_addr, _) = origin("prefetched");
+        let (proxy_addr, seen_connect) = stub_proxy(true);
+        let net = Net::with_proxy(Some(ureq::Proxy::new(&format!("http://{proxy_addr}")).unwrap()));
+        let url = format!("http://{origin_addr}/asset.js");
+        net.prefetch(url.clone());
+        assert_eq!(net.prefetched_len(&url), Some("prefetched".len()));
+        let response = net.fetch("GET", &url, &[], None).unwrap();
+        assert_eq!(response.text(), "prefetched");
+        assert_eq!(seen_connect.recv().unwrap()[0], format!("CONNECT {origin_addr} HTTP/1.1"));
+    }
+
+    #[test]
+    fn unavailable_proxy_never_falls_back_to_direct_connection() {
+        let (origin_addr, _) = origin("must-not-be-reached");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = listener.local_addr().unwrap().to_string();
+        drop(listener); // A closed proxy endpoint; the local origin remains directly reachable.
+        let net = Net::with_proxy(Some(ureq::Proxy::new(&format!("http://{proxy_addr}")).unwrap()));
+        assert!(net.fetch("GET", &format!("http://{origin_addr}/"), &[], None).is_err());
+    }
+
 }
